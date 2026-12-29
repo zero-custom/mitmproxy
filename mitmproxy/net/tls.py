@@ -1,4 +1,6 @@
+import logging
 import os
+import re
 import threading
 import typing
 from collections.abc import Callable
@@ -19,6 +21,14 @@ from cryptography.x509 import ObjectIdentifier
 from OpenSSL import SSL
 
 from mitmproxy import certs
+
+_CERT_BLOCK_RE = re.compile(
+    rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.DOTALL
+)
+_KEY_BLOCK_RE = re.compile(
+    rb"-----BEGIN (?:RSA |EC |DSA )?PRIVATE KEY-----.*?-----END (?:RSA |EC |DSA )?PRIVATE KEY-----",
+    re.DOTALL,
+)
 
 # Remove once pyOpenSSL 23.3.0 is released and bump version in pyproject.toml.
 try:  # pragma: no cover
@@ -202,7 +212,8 @@ def create_proxy_server_context(
     verify: Verify,
     ca_path: str | None,
     ca_pemfile: str | None,
-    client_cert: str | None,
+    client_cert: str | None = None,
+    client_cert_pem: bytes | None = None,
     legacy_server_connect: bool,
 ) -> SSL.Context:
     context: SSL.Context = _create_ssl_context(
@@ -224,7 +235,50 @@ def create_proxy_server_context(
         ) from e
 
     # Client Certs
-    if client_cert:
+    if client_cert_pem is not None:
+        cert_blocks = _CERT_BLOCK_RE.findall(client_cert_pem)
+        key_blocks = _KEY_BLOCK_RE.findall(client_cert_pem)
+        if not cert_blocks or not key_blocks:
+            raise RuntimeError(
+                "Cannot load TLS client certificate: no cert or key in PEM"
+            )
+        try:
+            leaf_cert = OpenSSL.crypto.load_certificate(
+                OpenSSL.crypto.FILETYPE_PEM, cert_blocks[0]
+            )
+            context.use_certificate(leaf_cert)
+            for cb in cert_blocks[1:]:
+                try:
+                    ca_cert = OpenSSL.crypto.load_certificate(
+                        OpenSSL.crypto.FILETYPE_PEM, cb
+                    )
+                    context.add_extra_chain_cert(ca_cert)
+                except (
+                    OpenSSL.crypto.Error,
+                    OpenSSL.SSL.Error,
+                    ValueError,
+                    TypeError,
+                ) as exc:
+                    logging.getLogger(__name__).warning(
+                        "client_certs: skipping chain certificate: %s", exc
+                    )
+            key = OpenSSL.crypto.load_privatekey(
+                OpenSSL.crypto.FILETYPE_PEM, key_blocks[0]
+            )
+            context.use_privatekey(key)
+            context.check_privatekey()
+        except (
+            OpenSSL.crypto.Error,
+            OpenSSL.SSL.Error,
+            ValueError,
+            TypeError,
+            RuntimeError,
+        ) as e:
+            raise RuntimeError(f"Cannot load TLS client certificate: {e}") from e
+
+        # https://github.com/mitmproxy/mitmproxy/discussions/7550
+        SSL._lib.SSL_CTX_set_post_handshake_auth(context._context, 1)  # type: ignore
+    elif client_cert:
         try:
             context.use_privatekey_file(client_cert)
             context.use_certificate_chain_file(client_cert)

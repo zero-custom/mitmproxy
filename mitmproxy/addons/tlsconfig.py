@@ -1,8 +1,13 @@
 import ipaddress
 import logging
 import os
+import re
 import ssl
+import threading
 import urllib.parse
+from collections import OrderedDict
+from datetime import datetime
+from datetime import timezone
 from pathlib import Path
 from typing import Any
 from typing import Literal
@@ -11,6 +16,8 @@ from typing import TypedDict
 from aioquic.h3.connection import H3_ALPN
 from aioquic.tls import CipherSuite
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
 from OpenSSL import SSL
 
 from mitmproxy import certs
@@ -97,6 +104,485 @@ DEFAULT_HOSTFLAGS = (
     SSL._lib.X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS  # type: ignore
     | getattr(SSL._lib, "X509_CHECK_FLAG_NEVER_CHECK_SUBJECT", 0)  # type: ignore
 )
+
+
+# Overlapping-validity client certificate selection helpers.
+_CLIENT_CERT_CACHE: "OrderedDict[str, tuple[bytes, tuple[int, datetime], tuple[int, int, int, int] | None]]" = OrderedDict()
+_PARSE_CACHE: "OrderedDict[str, tuple[tuple[int, int, int, int] | None, list[tuple[x509.Certificate, bytes, bytes, bytes]]]]" = OrderedDict()
+_CLIENT_CERT_CACHE_LOCK = threading.Lock()
+_CLIENT_CERT_CACHE_MAX = 256
+
+
+def _is_valid_host(name: str) -> bool:
+    # Reject empty/NUL/path-traversal names. Hostname validity is not strictly
+    # enforced (to allow underscores and IDN); containment is verified via
+    # _is_within().
+    if not name or "\x00" in name:
+        return False
+    if "/" in name or "\\" in name or ".." in name:
+        return False
+    return True
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def _cert_public_key_bytes(cert: x509.Certificate) -> bytes | None:
+    try:
+        key = cert.public_key()
+    except (TypeError, ValueError, UnsupportedAlgorithm):
+        return None
+    try:
+        return key.public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    except (TypeError, ValueError, UnsupportedAlgorithm):
+        try:
+            return key.public_bytes(
+                serialization.Encoding.Raw, serialization.PublicFormat.Raw
+            )
+        except (TypeError, ValueError, UnsupportedAlgorithm):
+            return None
+
+
+def _key_public_key_bytes(key: Any) -> bytes | None:
+    try:
+        pub = key.public_key()
+    except (TypeError, ValueError, UnsupportedAlgorithm):
+        return None
+    try:
+        return pub.public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    except (TypeError, ValueError, UnsupportedAlgorithm):
+        try:
+            return pub.public_bytes(
+                serialization.Encoding.Raw, serialization.PublicFormat.Raw
+            )
+        except (TypeError, ValueError, UnsupportedAlgorithm):
+            return None
+
+
+def _is_suitable_client_cert(cert: x509.Certificate) -> bool:
+    # Exclude CA certificates.
+    try:
+        bc = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+        if bc.ca:
+            return False
+    except x509.ExtensionNotFound:
+        pass
+    except (x509.DuplicateExtension, ValueError, UnsupportedAlgorithm):
+        return False  # malformed extension: fail-closed
+    # If an EKU is present it must include clientAuth.
+    try:
+        eku = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+        if x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH not in eku:
+            return False
+    except x509.ExtensionNotFound:
+        pass
+    except (x509.DuplicateExtension, ValueError, UnsupportedAlgorithm):
+        return False  # malformed extension: fail-closed
+    return True
+
+
+_CERT_BLOCK_RE = re.compile(
+    rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.DOTALL
+)
+_KEY_BLOCK_RE = re.compile(
+    rb"-----BEGIN (?:RSA |EC |DSA )?PRIVATE KEY-----"
+    rb".*?"
+    rb"-----END (?:RSA |EC |DSA )?PRIVATE KEY-----",
+    re.DOTALL,
+)
+
+
+def _parse_pem_blocks(data: bytes) -> tuple[list[bytes], list[bytes]]:
+    return _CERT_BLOCK_RE.findall(data), _KEY_BLOCK_RE.findall(data)
+
+
+def _parse_cert_file(
+    path: str,
+    data: bytes | None = None,
+    stat_fp: tuple[int, int, int, int] | None = None,
+) -> list[tuple[x509.Certificate, bytes, bytes, bytes]]:
+    """Parse a PEM file into ``(cert, cert_pem, key_pem, chain_pem)`` tuples.
+
+    Only certificates with a matching private key are returned, so
+    ``key_pem`` is never ``None``. ``chain_pem`` contains the CA certificates
+    that form a valid chain from *cert* (matched by issuer/subject, regardless
+    of their position in the file).
+    """
+    cache_key = os.path.realpath(path)
+    if stat_fp is None:
+        try:
+            st = os.stat(path)
+            stat_fp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            stat_fp = None
+
+    with _CLIENT_CERT_CACHE_LOCK:
+        cached = _PARSE_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stat_fp:
+            _PARSE_CACHE.move_to_end(cache_key)
+            return cached[1]
+
+    if data is None:
+        try:
+            data = Path(path).read_bytes()
+        except OSError as exc:
+            logger.warning("client_certs: could not read %s: %s", path, exc)
+            # Do not cache read failures (negative cache causes stale empty results).
+            return []
+
+    cert_blocks, key_blocks = _parse_pem_blocks(data)
+
+    keys: list[tuple[Any, bytes]] = []
+    for kb in key_blocks:
+        try:
+            key = serialization.load_pem_private_key(kb, password=None)
+            keys.append((key, kb))
+        except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
+            logger.warning(
+                "client_certs: could not parse private key in %s: %s", path, exc
+            )
+
+    # Pre-compute the set of cert blocks that have a matching private key
+    # (candidate leaves) so they can be excluded from chain construction.
+    candidate_leaf_blocks: set[bytes] = set()
+    for cb in cert_blocks:
+        try:
+            c = x509.load_pem_x509_certificate(cb)
+        except (ValueError, UnsupportedAlgorithm):
+            continue
+        # Skip CA certificates.
+        try:
+            bc = c.extensions.get_extension_for_class(x509.BasicConstraints).value
+            if bc.ca:
+                continue
+        except x509.ExtensionNotFound:
+            pass
+        except (x509.DuplicateExtension, ValueError, UnsupportedAlgorithm):
+            continue  # malformed: skip this certificate
+        cert_pk = _cert_public_key_bytes(c)
+        if cert_pk is None:
+            continue
+        for key, key_block in keys:
+            try:
+                key_pk = _key_public_key_bytes(key)
+            except (ValueError, TypeError):
+                continue
+            if key_pk is not None and cert_pk == key_pk:
+                candidate_leaf_blocks.add(cb)
+                break
+
+    result: list[tuple[x509.Certificate, bytes, bytes, bytes]] = []
+    for cert_block in cert_blocks:
+        try:
+            cert = x509.load_pem_x509_certificate(cert_block)
+        except (ValueError, UnsupportedAlgorithm) as exc:
+            logger.warning(
+                "client_certs: could not parse certificate in %s: %s", path, exc
+            )
+            continue
+        # Skip CA certificates (they are part of the chain, not client certs).
+        try:
+            bc = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+            if bc.ca:
+                continue
+        except x509.ExtensionNotFound:
+            pass
+        except (x509.DuplicateExtension, ValueError, UnsupportedAlgorithm):
+            continue  # malformed: skip this certificate
+        matching_key: bytes | None = None
+        cert_pk = _cert_public_key_bytes(cert)
+        if cert_pk is None:
+            continue
+        for key, key_block in keys:
+            try:
+                key_pk = _key_public_key_bytes(key)
+            except (ValueError, TypeError):
+                continue
+            if key_pk is not None and cert_pk == key_pk:
+                matching_key = key_block
+                break
+        # Only keep certificates that have a matching private key.
+        if matching_key is None:
+            logger.debug(
+                "client_certs: no matching private key for a certificate in %s", path
+            )
+            continue
+        # Chain = CA certificates that form a valid chain from this leaf.
+        # Build the chain by issuer/subject matching so that only CAs that
+        # actually issued the leaf (or another CA in the chain) are included,
+        # regardless of their position in the file.  This handles both
+        # ``[leaf, CA, key]`` and ``[CA, leaf, key]`` layouts.
+        # Candidate leaf certificates (those with a matching private key) are
+        # excluded so a self-signed leaf is never mistaken for a CA.
+        candidate_blocks = candidate_leaf_blocks
+        chain_blocks: list[bytes] = []
+        collected: set[bytes] = set()
+        current_issuer = cert.issuer
+        progress = True
+        while progress:
+            progress = False
+            for cb in cert_blocks:
+                if cb in collected or cb == cert_block or cb in candidate_blocks:
+                    continue
+                try:
+                    c = x509.load_pem_x509_certificate(cb)
+                except (ValueError, UnsupportedAlgorithm):
+                    continue
+                try:
+                    bc = c.extensions.get_extension_for_class(
+                        x509.BasicConstraints
+                    ).value
+                    is_ca = bc.ca
+                except x509.ExtensionNotFound:
+                    # Old v1 roots may lack BasicConstraints; treat self-signed
+                    # certs as CA only if they are not a candidate leaf.
+                    is_ca = c.subject == c.issuer and cb not in candidate_blocks
+                except (x509.DuplicateExtension, ValueError, UnsupportedAlgorithm):
+                    # Malformed extension: skip this certificate (fail-closed).
+                    continue
+                if not is_ca:
+                    continue
+                if c.subject == current_issuer:
+                    chain_blocks.append(cb)
+                    collected.add(cb)
+                    current_issuer = c.issuer
+                    progress = True
+                    break
+        # Separate blocks with newlines so OpenSSL can parse each PEM block.
+        chain = b"\n".join(b.rstrip() for b in chain_blocks)
+        if chain:
+            chain = chain + b"\n"
+        result.append((cert, cert_block, matching_key, chain))
+
+    with _CLIENT_CERT_CACHE_LOCK:
+        while len(_PARSE_CACHE) >= _CLIENT_CERT_CACHE_MAX:
+            _PARSE_CACHE.popitem(last=False)
+        _PARSE_CACHE[cache_key] = (stat_fp, result)
+    return result
+
+
+def _select_best_cert(
+    entries: list[tuple[x509.Certificate, bytes, bytes, bytes]],
+) -> tuple[x509.Certificate, bytes, bytes, bytes] | None:
+    suitable = [e for e in entries if _is_suitable_client_cert(e[0])]
+    if not suitable:
+        logger.warning("client_certs: no suitable client certificate in file")
+        return None
+    now = datetime.now(timezone.utc)
+    valid = [
+        e
+        for e in suitable
+        if e[0].not_valid_before_utc <= now <= e[0].not_valid_after_utc
+    ]
+    if valid:
+        return max(valid, key=lambda e: e[0].not_valid_after_utc)
+    # No currently valid certificate: fail closed rather than sending an
+    # expired or not-yet-valid certificate.
+    logger.warning("client_certs: no currently valid certificate available")
+    return None
+
+
+def _drop_cached_under(root: str) -> None:
+    """Remove cached entries for paths under *root*."""
+    root_real = os.path.realpath(root)
+    with _CLIENT_CERT_CACHE_LOCK:
+        keys_to_drop = [
+            k
+            for k in list(_CLIENT_CERT_CACHE)
+            if k == root_real or k.startswith(root_real + os.sep)
+        ]
+        for k in keys_to_drop:
+            _CLIENT_CERT_CACHE.pop(k, None)
+        parse_keys = [
+            k
+            for k in list(_PARSE_CACHE)
+            if k == root_real or k.startswith(root_real + os.sep)
+        ]
+        for k in parse_keys:
+            _PARSE_CACHE.pop(k, None)
+
+
+def _drop_cached(realpath: str) -> None:
+    """Remove any cached entry for *realpath*."""
+    with _CLIENT_CERT_CACHE_LOCK:
+        _CLIENT_CERT_CACHE.pop(realpath, None)
+        _PARSE_CACHE.pop(realpath, None)
+
+
+def _is_currently_valid(cert: x509.Certificate) -> bool:
+    now = datetime.now(timezone.utc)
+    return cert.not_valid_before_utc <= now <= cert.not_valid_after_utc
+
+
+def _best_cert_from_file(path: str, root: str | None = None) -> bytes | None:
+    """Return the PEM bytes of the best client certificate for *path*.
+
+    A plain single-certificate file whose first (and only) certificate has a
+    matching private key is returned as-is (file contents). When the file
+    contains several certificates with overlapping validity periods, the one
+    that is currently valid and expires furthest in the future is selected and
+    its PEM (leaf + chain + key) is returned. Returns ``None`` when no usable
+    certificate is found.
+    """
+    realpath = os.path.realpath(path)
+    # Defense-in-depth: verify containment if a root was provided.
+    # Re-resolve root to catch symlink changes in the directory.
+    if root is not None:
+        root_real = os.path.realpath(root)
+        if not (realpath == root_real or realpath.startswith(root_real + os.sep)):
+            logger.warning("client_certs: path escapes root directory: %s", realpath)
+            _drop_cached(realpath)
+            return None
+    try:
+        fd = os.open(realpath, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            st = os.fstat(fd)
+            stat_fp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+            # Read all data from the same fd (atomic snapshot).
+            chunks = []
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            file_data = b"".join(chunks)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        logger.warning("client_certs: could not read %s: %s", path, exc)
+        _drop_cached(realpath)
+        return None
+
+    entries = _parse_cert_file(path, data=file_data, stat_fp=stat_fp)
+    if not entries:
+        logger.warning("client_certs: no usable certificate in %s", path)
+        _drop_cached(realpath)
+        return None
+
+    # Determine whether the original file can be returned unchanged: this is
+    # only safe when a single matched certificate occupies the first certificate
+    # block of the file.
+    try:
+        cert_blocks, key_blocks = _parse_pem_blocks(file_data)
+        first_block = cert_blocks[0] if cert_blocks else None
+    except (IndexError, ValueError):
+        cert_blocks = []
+        key_blocks = []
+        first_block = None
+    single_safe = (
+        len(entries) == 1
+        and _is_suitable_client_cert(entries[0][0])
+        and _is_currently_valid(entries[0][0])
+        and first_block is not None
+        and entries[0][1] == first_block
+        and len(cert_blocks) == 1
+        and len(key_blocks) == 1
+    )
+
+    selected_id = None
+    if single_safe:
+        selected_id = (entries[0][0].serial_number, entries[0][0].not_valid_after_utc)
+    else:
+        best = _select_best_cert(entries)
+        if best is None:
+            logger.warning("client_certs: no usable certificate in %s", path)
+            _drop_cached(realpath)
+            return None
+        selected_id = (best[0].serial_number, best[0].not_valid_after_utc)
+
+    with _CLIENT_CERT_CACHE_LOCK:
+        cached = _CLIENT_CERT_CACHE.get(realpath)
+        if cached is not None and cached[1] == selected_id and cached[2] == stat_fp:
+            _CLIENT_CERT_CACHE.move_to_end(realpath)
+            return cached[0]
+
+        # Build PEM bytes.
+        if single_safe:
+            pem_bytes = file_data
+        else:
+            _, cert_pem, key_pem, chain_pem = best  # type: ignore[possibly-undefined]
+            pem_bytes = cert_pem + b"\n"
+            if chain_pem:
+                pem_bytes = pem_bytes + chain_pem + b"\n"
+            pem_bytes = pem_bytes + key_pem + b"\n"
+
+        # Evict if needed
+        while len(_CLIENT_CERT_CACHE) >= _CLIENT_CERT_CACHE_MAX:
+            _CLIENT_CERT_CACHE.popitem(last=False)
+        _CLIENT_CERT_CACHE[realpath] = (pem_bytes, selected_id, stat_fp)
+    return pem_bytes
+
+
+def _resolve_client_cert(client_certs: str, server_name: str) -> bytes | None:
+    """Resolve the best client certificate path for *server_name*.
+
+    A single file is handled by :func:`_best_cert_from_file`. A directory is
+    expected to contain an exact ``{server_name}.pem`` file.
+    """
+    root = Path(client_certs)
+    if root.is_file():
+        result = _best_cert_from_file(str(root))
+        if result is None:
+            raise exceptions.OptionsError(
+                f"Could not resolve a usable client certificate from {client_certs}"
+            )
+        return result
+    if not root.is_dir():
+        _drop_cached_under(client_certs)
+        raise exceptions.OptionsError(
+            f"client_certs path is not a file or directory: {client_certs}"
+        )
+    if not _is_valid_host(server_name):
+        raise exceptions.OptionsError(
+            f"Invalid server name for client_certs: {server_name!r}"
+        )
+
+    exact = root / f"{server_name}.pem"
+    # Resolve symlinks first, then validate containment on the resolved path.
+    try:
+        resolved = exact.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise exceptions.OptionsError(
+            f"Cannot resolve client certificate {exact}: {exc}"
+        ) from exc
+    # A dangling symlink (resolve succeeded but target doesn't exist) is
+    # fail-closed, not "host not configured".  Use stat() (not exists())
+    # so that PermissionError is not swallowed and treated as "not configured".
+    try:
+        resolved.stat()
+    except FileNotFoundError:
+        if exact.is_symlink():
+            raise exceptions.OptionsError(
+                f"Dangling symlink for client certificate: {exact}"
+            )
+        logger.debug("client_certs: no %s in %s", exact, client_certs)
+        return None  # host not configured
+    except OSError as exc:
+        raise exceptions.OptionsError(
+            f"Cannot access client certificate {exact}: {exc}"
+        ) from exc
+    if not _is_within(resolved, root.resolve()):
+        _drop_cached(os.path.realpath(str(resolved)))
+        raise exceptions.OptionsError(
+            f"client_certs path escapes root directory: {exact}"
+        )
+    # Pass the resolved (symlink-free) path to _best_cert_from_file so that
+    # os.open(O_NOFOLLOW) succeeds and there is no TOCTOU gap.
+    result = _best_cert_from_file(str(resolved), root=str(root))
+    if result is None:
+        raise exceptions.OptionsError(
+            f"Could not resolve a usable client certificate from {exact}"
+        )
+    return result
 
 
 class AppData(TypedDict):
@@ -345,31 +831,35 @@ class TlsConfig:
             net_tls.Version[ctx.options.tls_version_server_min]
         )
 
-        client_cert: str | None = None
+        client_cert_pem: bytes | None = None
         if ctx.options.client_certs:
             client_certs = os.path.expanduser(ctx.options.client_certs)
-            if os.path.isfile(client_certs):
-                client_cert = client_certs
-            else:
-                server_name: str = server.sni or server.address[0]
-                p = os.path.join(client_certs, f"{server_name}.pem")
-                if os.path.isfile(p):
-                    client_cert = p
+            server_name: str = server.sni or server.address[0]
+            try:
+                client_cert_pem = _resolve_client_cert(client_certs, server_name)
+            except exceptions.OptionsError as exc:
+                logger.error("client_certs: %s", exc)
+                return  # fail-closed: do not establish TLS without a usable client cert
 
-        ssl_ctx = net_tls.create_proxy_server_context(
-            method=net_tls.Method.DTLS_CLIENT_METHOD
-            if tls_start.is_dtls
-            else net_tls.Method.TLS_CLIENT_METHOD,
-            min_version=net_tls.Version[ctx.options.tls_version_server_min],
-            max_version=net_tls.Version[ctx.options.tls_version_server_max],
-            cipher_list=tuple(cipher_list),
-            ecdh_curve=net_tls.get_curve(ctx.options.tls_ecdh_curve_server),
-            verify=verify,
-            ca_path=ctx.options.ssl_verify_upstream_trusted_confdir,
-            ca_pemfile=ctx.options.ssl_verify_upstream_trusted_ca,
-            client_cert=client_cert,
-            legacy_server_connect=ctx.options.ssl_insecure,
-        )
+        # Create the SSL context (may raise RuntimeError for bad client cert PEM).
+        try:
+            ssl_ctx = net_tls.create_proxy_server_context(
+                method=net_tls.Method.DTLS_CLIENT_METHOD
+                if tls_start.is_dtls
+                else net_tls.Method.TLS_CLIENT_METHOD,
+                min_version=net_tls.Version[ctx.options.tls_version_server_min],
+                max_version=net_tls.Version[ctx.options.tls_version_server_max],
+                cipher_list=tuple(cipher_list),
+                ecdh_curve=net_tls.get_curve(ctx.options.tls_ecdh_curve_server),
+                verify=verify,
+                ca_path=ctx.options.ssl_verify_upstream_trusted_confdir,
+                ca_pemfile=ctx.options.ssl_verify_upstream_trusted_ca,
+                client_cert_pem=client_cert_pem,
+                legacy_server_connect=ctx.options.ssl_insecure,
+            )
+        except (exceptions.OptionsError, RuntimeError) as exc:
+            logger.error("could not create TLS context: %s", exc)
+            return  # fail-closed
 
         tls_start.ssl_conn = SSL.Connection(ssl_ctx)
         if server.sni:
